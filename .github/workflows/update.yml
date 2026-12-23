@@ -1,0 +1,36 @@
+name: Update IPTV Playlist
+
+on:
+  schedule:
+    # Запуск щодня о 03:00 за UTC (05:00 ранку за Києвом взимку / 06:00 влітку)
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Завантажити репозиторій
+        uses: actions/checkout@v4
+
+      - name: Налаштувати Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Встановити requests
+        run: pip install requests
+
+      - name: Запустити скрипт оновлення
+        run: python iptv_updater.py
+
+      - name: Зберегти оновлений плейлист
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add my_iptv.m3u
+          git diff --staged --quiet || git commit -m "Оновлено IPTV плейлист"
+          git push
