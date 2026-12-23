@@ -1,9 +1,9 @@
 import re
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 
-# Беремо ТІЛЬКИ перевірені списки України та Польщі (світовий movies.m3u прибрали, бо там 90% Індії та сміття)
 SOURCES = [
     ("🇺🇦 Україна", "https://iptv-org.github.io/iptv/countries/ua.m3u"),
     ("🇺🇦 Україна", "https://iptv-org.github.io/iptv/languages/ukr.m3u"),
@@ -12,21 +12,17 @@ SOURCES = [
 
 EPG_URL = "https://iptv-org.github.io/epg/guides/ua.xml"
 
-# Жорсткий чорний список: росія, окупанти, пропаганда + радіо
+# Чорний список: окупанти, росія, пропаганда та радіо
 BLACKLIST_KEYWORDS = [
-    # Окупанти / пропаганда
     "новоросія", "новороссия", "novorossiya", "novoros", "днр", "лнр", "dnr", "lnr",
-    "оплот", "oplot", "юнион", "union tv", "луганск", "донецк", "донбасс",
-    "крым 24", "крим 24", "таврия", "за!tv", "za!tv", "мариуполь 24", "first republic",
-    # Російські канали
+    "оплот", "oplot", "оплот тв", "oplot tv", "юнион", "union tv", "луганск", "донецк",
+    "донбасс", "крым 24", "крим 24", "таврия", "за!tv", "za!tv", "мариуполь 24", "first republic",
     "россия", "росія", "russia", "ртр", "нтв", "звезда", "царьград", "соловьев",
     "первый канал", "рбк", "рен тв", "ren tv", "стс", "тнт", "пятница", "домашний",
     "спас", "твц", "пятый канал", "матч тв", "карусель", "москва 24", "мир 24",
-    # Радіостанції (щоб не було аудіо без відео)
     "radio", "радіо", "радио", " fm", ".fm", "fm ", "hit fm", "lux fm", "наше радіо",
 ]
 
-# Ключові слова для виділення фільмових каналів в окрему групу
 UA_MOVIE_KEYWORDS = [
     "фільм", "кіно", "cinema", "movie", "serial", "серіал", "tv1000", "megogo",
     "enter-фільм", "enter-film", "cine+", "hollywood", "paramount", "vip ", "комедія", "бойовик"
@@ -37,8 +33,8 @@ PL_MOVIE_KEYWORDS = [
 ]
 
 OUTPUT_FILE = "my_iptv.m3u"
-CHECK_TIMEOUT = 6
-MAX_WORKERS = 20
+FFPROBE_TIMEOUT = 8  # секунд на перевірку одного каналу
+MAX_WORKERS = 10     # для ffprobe краще не ставити забагато одночасно
 
 
 def download_playlist(url: str) -> str:
@@ -62,10 +58,8 @@ def set_group_title(extinf: str, new_group: str) -> str:
 
 def is_blacklisted(name: str, extinf: str, url: str) -> bool:
     haystack = f"{name} {extinf} {url}".lower()
-    # Перевірка чорного списку
     if any(bad in haystack for bad in BLACKLIST_KEYWORDS):
         return True
-    # Відсікаємо все, що позначене як .ru домен або /ru/ в посиланні
     if re.search(r'(\.ru(/|$|:)|\b(ru|rus)\b)', url.lower()):
         return True
     return False
@@ -81,7 +75,6 @@ def parse_m3u(content: str, default_group: str) -> list[dict]:
             current_extinf = line
         elif line.startswith("http") and current_extinf:
             name = current_extinf.split(",")[-1].strip()
-            extinf_lower = current_extinf.lower()
             name_lower = name.lower()
 
             if is_blacklisted(name, current_extinf, line):
@@ -89,7 +82,6 @@ def parse_m3u(content: str, default_group: str) -> list[dict]:
                 continue
 
             group = default_group
-
             if default_group == "🇺🇦 Україна":
                 if any(kw in name_lower for kw in UA_MOVIE_KEYWORDS):
                     group = "🎬 Фільми українською"
@@ -107,25 +99,29 @@ def parse_m3u(content: str, default_group: str) -> list[dict]:
     return channels
 
 
-def is_stream_alive(channel: dict) -> bool:
-    headers = {"User-Agent": "Mozilla/5.0"}
+def is_video_stream_alive(channel: dict) -> bool:
+    """Перевіряє через ffprobe, чи є в потоці РЕАЛЬНЕ живе відео."""
     url = channel["url"]
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-user_agent", "Mozilla/5.0",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name",
+        "-of", "csv=p=0",
+        url,
+    ]
     try:
-        with requests.get(url, headers=headers, timeout=CHECK_TIMEOUT, stream=True) as r:
-            if r.status_code not in (200, 206):
-                return False
-
-            chunk = next(r.iter_content(chunk_size=2048), b"")
-            if not chunk:
-                return False
-
-            if ".m3u8" in url.lower() or "mpegurl" in r.headers.get("Content-Type", "").lower():
-                text = chunk.decode("utf-8", errors="ignore")
-                if "#EXTM3U" not in text:
-                    return False
-
-            return True
-    except requests.RequestException:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=FFPROBE_TIMEOUT,
+            text=True,
+        )
+        # Якщо ffprobe повернув назву відеокодека (наприклад, h264 або hevc) — канал живий!
+        return res.returncode == 0 and bool(res.stdout.strip())
+    except (subprocess.TimeoutExpired, FileNotFoundError):
         return False
 
 
@@ -146,11 +142,11 @@ def main():
             unique_channels[ch["url"]] = ch
 
     candidates = list(unique_channels.values())
-    print(f"\nУнікальних каналів до перевірки: {len(candidates)}")
+    print(f"\nУнікальних каналів до глибокої перевірки через ffprobe: {len(candidates)}")
 
     alive_channels = []
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = {executor.submit(is_stream_alive, ch): ch for ch in candidates}
+        futures = {executor.submit(is_video_stream_alive, ch): ch for ch in candidates}
         for future in as_completed(futures):
             ch = futures[future]
             if future.result():
@@ -170,7 +166,7 @@ def main():
             f.write(f"{ch['extinf']}\n{ch['url']}\n")
 
     elapsed = round(time.time() - start, 1)
-    print(f"\nГотово за {elapsed} с! Робочих каналів збережено: {len(alive_channels)} -> {OUTPUT_FILE}")
+    print(f"\nГотово за {elapsed} с! Каналів із реальним відео: {len(alive_channels)} -> {OUTPUT_FILE}")
 
 
 if __name__ == "__main__":
