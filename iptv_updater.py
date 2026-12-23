@@ -3,29 +3,41 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 
-# Джерела відкритих плейлистів (у форматі: "назва групи за замовчуванням", "посилання")
+# Беремо ТІЛЬКИ перевірені списки України та Польщі (світовий movies.m3u прибрали, бо там 90% Індії та сміття)
 SOURCES = [
     ("🇺🇦 Україна", "https://iptv-org.github.io/iptv/countries/ua.m3u"),
     ("🇺🇦 Україна", "https://iptv-org.github.io/iptv/languages/ukr.m3u"),
     ("🇵🇱 Польща", "https://iptv-org.github.io/iptv/countries/pl.m3u"),
-    ("🎬 Фільми (інші)", "https://iptv-org.github.io/iptv/categories/movies.m3u"),
 ]
 
-# Програма передач (EPG) від iptv-org — плеєри типу TiviMate чи OTT Navigator підхоплять її самі
 EPG_URL = "https://iptv-org.github.io/epg/guides/ua.xml"
 
-# Ключові слова для виділення фільмових каналів в окрему групу "🎬 Фільми українською"
-UA_MOVIE_KEYWORDS = [
-    "фільм", "кіно", "cinema", "movie", "serial", "серіал", "hd", "tv1000", "megogo",
-    "cine", "enter-фільм", "нло", "2+2", "paramount", "hollywood", "bollywood", "vip"
+# Жорсткий чорний список: росія, окупанти, пропаганда + радіо
+BLACKLIST_KEYWORDS = [
+    # Окупанти / пропаганда
+    "новоросія", "новороссия", "novorossiya", "novoros", "днр", "лнр", "dnr", "lnr",
+    "оплот", "oplot", "юнион", "union tv", "луганск", "донецк", "донбасс",
+    "крым 24", "крим 24", "таврия", "за!tv", "za!tv", "мариуполь 24", "first republic",
+    # Російські канали
+    "россия", "росія", "russia", "ртр", "нтв", "звезда", "царьград", "соловьев",
+    "первый канал", "рбк", "рен тв", "ren tv", "стс", "тнт", "пятница", "домашний",
+    "спас", "твц", "пятый канал", "матч тв", "карусель", "москва 24", "мир 24",
+    # Радіостанції (щоб не було аудіо без відео)
+    "radio", "радіо", "радио", " fm", ".fm", "fm ", "hit fm", "lux fm", "наше радіо",
 ]
 
-# Додатковий фільтр для загальних фільмових каналів (щоб не тягнуло 500 екзотичних мов)
-# Залишаємо лише ті, де є українська, англійська або польська
-ALLOW_OTHER_MOVIES_LANG = ["ukr", "ua", "pol", "pl"]
+# Ключові слова для виділення фільмових каналів в окрему групу
+UA_MOVIE_KEYWORDS = [
+    "фільм", "кіно", "cinema", "movie", "serial", "серіал", "tv1000", "megogo",
+    "enter-фільм", "enter-film", "cine+", "hollywood", "paramount", "vip ", "комедія", "бойовик"
+]
+
+PL_MOVIE_KEYWORDS = [
+    "film", "kino", "cinema", "movie", "serial", "axn", "hbo", "canal+", "stopklatka", "aleph"
+]
 
 OUTPUT_FILE = "my_iptv.m3u"
-CHECK_TIMEOUT = 5
+CHECK_TIMEOUT = 6
 MAX_WORKERS = 20
 
 
@@ -40,14 +52,23 @@ def download_playlist(url: str) -> str:
 
 
 def set_group_title(extinf: str, new_group: str) -> str:
-    """Акуратно підміняє або додає group-title="..." у рядок #EXTINF."""
     if 'group-title="' in extinf:
         return re.sub(r'group-title="[^"]*"', f'group-title="{new_group}"', extinf)
-    # Якщо group-title ще не було — вставляємо перед останньою комою
     parts = extinf.rsplit(",", 1)
     if len(parts) == 2:
         return f'{parts[0]} group-title="{new_group}",{parts[1]}'
     return extinf
+
+
+def is_blacklisted(name: str, extinf: str, url: str) -> bool:
+    haystack = f"{name} {extinf} {url}".lower()
+    # Перевірка чорного списку
+    if any(bad in haystack for bad in BLACKLIST_KEYWORDS):
+        return True
+    # Відсікаємо все, що позначене як .ru домен або /ru/ в посиланні
+    if re.search(r'(\.ru(/|$|:)|\b(ru|rus)\b)', url.lower()):
+        return True
+    return False
 
 
 def parse_m3u(content: str, default_group: str) -> list[dict]:
@@ -62,22 +83,18 @@ def parse_m3u(content: str, default_group: str) -> list[dict]:
             name = current_extinf.split(",")[-1].strip()
             extinf_lower = current_extinf.lower()
             name_lower = name.lower()
+
+            if is_blacklisted(name, current_extinf, line):
+                current_extinf = None
+                continue
+
             group = default_group
 
-            # Якщо це український канал, але в назві чи тегах є натяк на фільми/серіали —
-            # перекидаємо його в окрему зручну категорію "🎬 Фільми українською"
             if default_group == "🇺🇦 Україна":
-                if any(kw in name_lower or kw in extinf_lower for kw in UA_MOVIE_KEYWORDS):
+                if any(kw in name_lower for kw in UA_MOVIE_KEYWORDS):
                     group = "🎬 Фільми українською"
-
-            # Із загального світового списку фільмів залишаємо тільки UA / PL
-            if default_group == "🎬 Фільми (інші)":
-                if not any(tag in extinf_lower or tag in name_lower for tag in ALLOW_OTHER_MOVIES_LANG):
-                    current_extinf = None
-                    continue
-                if "ukr" in extinf_lower or "ua" in name_lower:
-                    group = "🎬 Фільми українською"
-                else:
+            elif default_group == "🇵🇱 Польща":
+                if any(kw in name_lower for kw in PL_MOVIE_KEYWORDS):
                     group = "🇵🇱 Фільми польською"
 
             channels.append({
@@ -92,16 +109,29 @@ def parse_m3u(content: str, default_group: str) -> list[dict]:
 
 def is_stream_alive(channel: dict) -> bool:
     headers = {"User-Agent": "Mozilla/5.0"}
+    url = channel["url"]
     try:
-        with requests.get(channel["url"], headers=headers, timeout=CHECK_TIMEOUT, stream=True) as r:
-            return r.status_code in (200, 206, 301, 302)
+        with requests.get(url, headers=headers, timeout=CHECK_TIMEOUT, stream=True) as r:
+            if r.status_code not in (200, 206):
+                return False
+
+            chunk = next(r.iter_content(chunk_size=2048), b"")
+            if not chunk:
+                return False
+
+            if ".m3u8" in url.lower() or "mpegurl" in r.headers.get("Content-Type", "").lower():
+                text = chunk.decode("utf-8", errors="ignore")
+                if "#EXTM3U" not in text:
+                    return False
+
+            return True
     except requests.RequestException:
         return False
 
 
 def main():
     start = time.time()
-    print("Завантажую відкриті бази каналів...")
+    print("Завантажую бази каналів...")
     raw_channels = []
     for group_name, url in SOURCES:
         content = download_playlist(url)
@@ -110,7 +140,6 @@ def main():
             print(f"  + {len(parsed)} каналів із {url} ({group_name})")
             raw_channels.extend(parsed)
 
-    # Прибираємо дублікати за URL
     unique_channels = {}
     for ch in raw_channels:
         if ch["url"] not in unique_channels:
@@ -118,7 +147,6 @@ def main():
 
     candidates = list(unique_channels.values())
     print(f"\nУнікальних каналів до перевірки: {len(candidates)}")
-    print("Перевіряю, які потоки реально живі...")
 
     alive_channels = []
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
@@ -128,7 +156,6 @@ def main():
             if future.result():
                 alive_channels.append(ch)
 
-    # Сортуємо спершу за групами (Україна -> Фільми UA -> Польща -> Фільми PL), потім за алфавітом
     group_order = {
         "🇺🇦 Україна": 1,
         "🎬 Фільми українською": 2,
